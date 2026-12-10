@@ -586,19 +586,34 @@ def camera_rgb(prep: Prepared, look: Look, cells: int = 0, wb=None, cap_wb=None)
     return out
 
 
-def render(prep: Prepared, colour: dict, look: Look, cells: int = 0) -> np.ndarray:
-    """A finished picture: 16-bit sRGB, upright. `cells` > 0 gives a reduced preview."""
+def _shrink(cam: np.ndarray, long_edge: int | None) -> np.ndarray:
+    """Linear RGB reduced so its longer side is `long_edge` pixels. Never enlarges.
+
+    Done here, on linear data before the tone curve: a thin bright trail
+    averaged with the dark sky beside it then keeps its light and its colour.
+    """
+    h, w = cam.shape[:2]
+    if not long_edge or long_edge >= max(h, w):
+        return cam
+    k = long_edge / max(h, w)
+    size = (max(1, round(w * k)), max(1, round(h * k)))
+    return cv2.resize(cam, size, interpolation=cv2.INTER_AREA)
+
+
+def render(prep: Prepared, colour: dict, look: Look, cells: int = 0, long_edge: int | None = None) -> np.ndarray:
+    """A finished picture: 16-bit sRGB, upright. `cells` > 0 gives a reduced preview, `long_edge` a set size."""
     if cells:
         img = _tone(camera_rgb(prep, look, cells, cap_wb=colour_setup(colour, look)[0]), prep, colour, look)
     else:
-        img = _tone(camera_rgb(prep, look, wb=colour_setup(colour, look)[0]), prep, colour, look, balanced=True)
+        cam = _shrink(camera_rgb(prep, look, wb=colour_setup(colour, look)[0]), long_edge)
+        img = _tone(cam, prep, colour, look, balanced=True)
     return apply_flip(img, int(colour.get("flip", 0)))
 
 
-def render_linear(prep: Prepared, colour: dict, look: Look) -> np.ndarray:
+def render_linear(prep: Prepared, colour: dict, look: Look, long_edge: int | None = None) -> np.ndarray:
     """The chosen picture as linear sRGB float, 1.0 = sensor saturation, with no exposure or tone applied."""
     wb, matrix, _ = colour_setup(colour, look)
-    cam = camera_rgb(prep, look, wb=wb)
+    cam = _shrink(camera_rgb(prep, look, wb=wb), long_edge)
     out = np.empty(cam.shape, np.float32)
     kernels.linear_srgb(cam, np.array([1.0, 1.0, 1.0, wb[3]], np.float32), matrix, np.float32(1.0 / prep.white_span), out)
     return apply_flip(out, int(colour.get("flip", 0)))

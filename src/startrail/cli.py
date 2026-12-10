@@ -42,6 +42,9 @@ def main(argv=None) -> int:
                    "0 turns it off (default 1)")  # fmt: skip
     g.add_argument("--no-hot-pixels", action="store_true", help="do not repair hot pixels")
     g.add_argument("--keep-streaks", action="store_true", help="leave aeroplane, satellite and meteor streaks in")
+    g.add_argument("--long-edge", type=int, metavar="PIXELS",
+                   help="longer side of every picture written, in pixels; the shorter side follows from the photo's "
+                        "shape. Only ever makes them smaller (default: full size)")
     g.add_argument("--extras", action="store_true",
                    help="also write startrails_classic.jpg (plain stack) and startrails_no_trails.jpg (the average)")  # fmt: skip
     g.add_argument("--linear", action="store_true", help="also write startrails_linear.tif: 32-bit float, linear, no tone curve")
@@ -50,6 +53,8 @@ def main(argv=None) -> int:
     s.add_argument("--darks", type=Path, help="folder of dark frames (lens cap on, same exposure and ISO)")
     s.add_argument("--first", type=int, help="first frame to use, counting from 1 in shooting order")
     s.add_argument("--last", type=int, help="last frame to use")
+    s.add_argument("--percent", type=float, metavar="P",
+                   help="use only the first P percent of the frames (of those left by --first/--last): shorter trails")
     s.add_argument("--no-shake", action="store_true", help="do not measure or correct camera movement")
     s.add_argument("--shake-tolerance", type=float, default=0.2,
                    help="camera movement below this many pixels is left uncorrected (default 0.2)")  # fmt: skip
@@ -69,6 +74,10 @@ def main(argv=None) -> int:
         ap.error(f"{a.darks} is not a folder")
     if a.first is not None and a.first < 1:
         ap.error("--first counts from 1")
+    if a.long_edge is not None and a.long_edge < 16:
+        ap.error("--long-edge must be at least 16 pixels")
+    if a.percent is not None and not 0 < a.percent <= 100:
+        ap.error("--percent must be above 0 and at most 100")
     if a.last is not None and a.last < (a.first or 1):
         ap.error("--last must not be before --first")
 
@@ -81,8 +90,8 @@ def main(argv=None) -> int:
         shake=not a.no_shake, shake_tolerance=a.shake_tolerance, drop_blurred=not a.keep_blurred, darks=a.darks,
         level_sky=not a.no_level_sky, mean_first=a.mean_frames[0] if a.mean_frames else None,
         mean_last=a.mean_frames[1] if a.mean_frames else None,
-        first=a.first, last=a.last, fast_decode=not a.no_fast_decode, jobs=a.jobs, quiet=a.quiet, look=look,
-        hot=not a.no_hot_pixels, streaks=not a.keep_streaks, extras=a.extras, linear=a.linear,
+        first=a.first, last=a.last, percent=a.percent, fast_decode=not a.no_fast_decode, jobs=a.jobs, quiet=a.quiet, look=look,
+        hot=not a.no_hot_pixels, streaks=not a.keep_streaks, extras=a.extras, linear=a.linear, long_edge=a.long_edge,
     )  # fmt: skip
     out = a.out or a.folder / "startrail_out"
     say = (lambda *_a, **_k: None) if a.quiet else print

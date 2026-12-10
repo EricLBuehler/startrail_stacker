@@ -37,6 +37,8 @@ class Config:
     darks: Path | None = None  # folder of dark frames (lens cap on, same settings)
     first: int | None = None  # use only frames first..last (1-based, inclusive)
     last: int | None = None
+    long_edge: int | None = None  # longer side of every picture written, in pixels; None = full size
+    percent: float | None = None  # use only this share of them, counted from the first one used
     level_sky: bool = True  # bring every frame to the same sky brightness, and leave out what a passing light lit up
     mean_first: int | None = None  # average only frames mean_first..mean_last of those stacked (default: chosen automatically)
     mean_last: int | None = None
@@ -250,6 +252,8 @@ def run(folder: Path, cfg: Config, paths: list[Path] | None = None) -> Stack:
         exif = list(pool.map(exif_info, paths))
         paths, exif = _shooting_order(paths, exif)
         lo, hi = (cfg.first or 1) - 1, cfg.last or len(paths)
+        if cfg.percent is not None:
+            hi = min(hi, lo + max(1, round((min(hi, len(paths)) - lo) * cfg.percent / 100.0)))
         paths, exif = paths[max(lo, 0) : hi], exif[max(lo, 0) : hi]
         n = len(paths)
         if n < 2:
@@ -600,18 +604,18 @@ def write_outputs(stack: Stack, prep: finish.Prepared, out: Path, cfg: Config, s
     with ThreadPoolExecutor(4) as pool:
         jobs_out = []
         for name, lk in pictures:
-            img = finish.render(prep, stack.colour, lk)
+            img = finish.render(prep, stack.colour, lk, long_edge=cfg.long_edge)
             jobs_out.append(pool.submit(jpeg, name + ".jpg", img))
             if name == "startrails":
                 jobs_out.append(pool.submit(tiff, name + ".tif", img, iccprofile=icc))
         if cfg.linear:
-            jobs_out.append(pool.submit(tiff, "startrails_linear.tif", finish.render_linear(prep, stack.colour, look)))
+            jobs_out.append(pool.submit(tiff, "startrails_linear.tif", finish.render_linear(prep, stack.colour, look, cfg.long_edge)))
         if save:  # lets --rerender and --ui work without stacking again
             jobs_out.append(pool.submit(lambda: files.__setitem__(STACK_FILE, save_stack(stack, out))))
         for j in jobs_out:
             j.result()
     p = out / "report.json"
-    summary = {**stack.info, **prep.info, "look": asdict(look)}
+    summary = {**stack.info, **prep.info, "look": asdict(look), "long_edge": cfg.long_edge}
     p.write_text(json.dumps({"summary": summary, "frames": stack.frames}, indent=2, default=str))
     files["report.json"] = p
     return files

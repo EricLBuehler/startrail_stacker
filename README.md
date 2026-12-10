@@ -39,7 +39,7 @@ uv run startrail /path/to/folder/of/raws --rerender --exposure 0.5 --trails 1.5
 
 `--rerender` honours everything under "look" in `--help`: `--view`, `--exposure`, `--trails`,
 `--cleanup`, `--black`, `--foreground`, `--contrast`, `--saturation`, `--smooth`, `--wb`, `--warmth`,
-`--no-hot-pixels`, `--keep-streaks`, `--extras`, `--linear`. Stacking options need a full run.
+`--no-hot-pixels`, `--keep-streaks`, `--long-edge`, `--extras`, `--linear`. Stacking options need a full run.
 
 ## How it works
 
@@ -99,7 +99,10 @@ shifts it cooler or warmer.
   so pair it with a lower `--black`.
 - `--cleanup 3` how clearly a spot must stand out before it counts as trail; `0` turns it off.
 - `--smooth 1` how far trails are averaged along themselves; `0` turns it off.
-- `--first N --last M` use only part of the sequence. `--mean-frames A B` average only those
+- `--long-edge 3840` the longer side of every picture written, in pixels; the shorter side follows
+  from the photo's shape. It only ever makes them smaller.
+- `--first N --last M` use only part of the sequence; `--percent 50` only the first half of it, for
+  shorter trails. `--mean-frames A B` average only those
   frames (the trails still use all); by default this is chosen automatically.
 - `--darks FOLDER` dark frames: lens cap on, same exposure time and ISO, ideally shot right after.
 - `--no-shake`, `--keep-blurred`, `--no-level-sky`, `--keep-streaks` switch single steps off.

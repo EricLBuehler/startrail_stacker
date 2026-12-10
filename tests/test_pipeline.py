@@ -178,6 +178,29 @@ def test_outputs_rerender_and_frame_range(steady, tmp_path):
     assert linear.dtype == np.float32 and 0 < linear.mean() < 0.2
 
 
+def test_percent_uses_the_first_part_of_the_sequence(steady):
+    d, _, _ = steady
+    assert run(d, Config(quiet=True, percent=50)).n_frames == FRAMES // 2
+    part = run(d, Config(quiet=True, first=9, percent=25))
+    assert part.n_frames == 10 and part.frames[0]["file"] == "synth_0008.npz"
+
+
+def test_long_edge_sets_the_size_of_every_picture(steady, tmp_path):
+    import tifffile
+    from PIL import Image
+
+    d, _, _ = steady
+    out = tmp_path / "out"
+    assert cli.main([str(d), "-o", str(out), "-q", "--extras", "--linear", "--long-edge", "600"]) == 0
+    for name in ("startrails.jpg", "startrails_classic.jpg", "startrails_no_trails.jpg"):
+        assert Image.open(out / name).size == (600, 400), name
+    assert tifffile.imread(out / "startrails.tif").shape == (400, 600, 3)
+    assert tifffile.imread(out / "startrails_linear.tif").shape == (400, 600, 3)
+    # Larger than the photo: it is left at full size. And the saved stack is unaffected either way.
+    assert cli.main([str(d), "-o", str(out), "-q", "--rerender", "--long-edge", "5000"]) == 0
+    assert Image.open(out / "startrails.jpg").size == (SENSOR[1], SENSOR[0])
+
+
 def test_missing_stack_and_empty_folder_are_reported(tmp_path, capsys):
     assert cli.main([str(tmp_path), "--rerender"]) == 1
     assert "no saved stack" in capsys.readouterr().err
