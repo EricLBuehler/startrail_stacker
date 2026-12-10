@@ -58,7 +58,7 @@ class Session:
         self.stack = load_stack(out)
         self.lock = threading.Lock()  # one compiled parallel loop at a time
         self._hot = cfg.hot
-        self.prep = finish.prepare(self.stack, hot=self._hot)
+        self.prep = finish.prepare(self.stack, hot=self._hot, streaks=cfg.streaks)
         self.flip = int(self.stack.colour.get("flip", 0))
         H, W = self.prep.shape
         self.full = (H, W) if self.flip in (5, 6) else (W, H)  # upright (width, height)
@@ -81,14 +81,14 @@ class Session:
             view=p.get("view") if p.get("view") in finish.VIEWS else base.view,
             wb=p.get("wb") if p.get("wb") in ("as-shot", "daylight") else base.wb,
             warmth=num("warmth", -2, 2), exposure=num("exposure", -6, 6), trails=num("trails", 0, 8),
-            cleanup=num("cleanup", 0, 20), black=num("black", 0, 0.95), contrast=num("contrast", 0.3, 3),
-            saturation=num("saturation", 0, 4),
+            cleanup=num("cleanup", 0, 20), black=num("black", 0, 1), foreground=num("foreground", 0, 4), contrast=num("contrast", 0.3, 3),
+            saturation=num("saturation", 0, 4), smooth=base.smooth,
         )  # fmt: skip
 
     def _prepared(self, p: dict) -> finish.Prepared:
         hot = bool(p.get("hot", True))
         if hot != self._hot:
-            self.prep, self._hot = finish.prepare(self.stack, hot=hot), hot
+            self.prep, self._hot = finish.prepare(self.stack, hot=hot, streaks=self.cfg.streaks), hot
         return self.prep
 
     def image(self, p: dict) -> tuple[bytes, dict]:
@@ -114,11 +114,12 @@ class Session:
         H, W = prep.shape
         sx0, sy0, sx1, sy1 = upright_to_sensor((x0, y0, x0 + w, y0 + h), (H, W), self.flip)
         # A margin so the demosaic and the edges of the window see their real neighbours; even, to keep the Bayer phase.
-        m = 8
+        m = 8 + int(np.ceil(finish.SMOOTH_REACH * max(look.smooth, 0.0)))
         ax0, ay0 = max(0, (sx0 - m) // 2 * 2), max(0, (sy0 - m) // 2 * 2)
         ax1, ay1 = min(W, (sx1 + m + 1) // 2 * 2), min(H, (sy1 + m + 1) // 2 * 2)
         cut = lambda a: np.ascontiguousarray(a[ay0:ay1, ax0:ax1])  # noqa: E731
-        part = replace(prep, mu=cut(prep.mu), excess=cut(prep.excess), score=cut(prep.score))
+        part = replace(prep, mu=cut(prep.mu), excess=cut(prep.excess), score=cut(prep.score), sky=cut(prep.sky),
+                       is_sky=None if prep.is_sky is None else cut(prep.is_sky), origin=(ay0, ax0))
         colour = {**self.stack.colour, "flip": 0}
         img = finish.render(part, colour, look)[sy0 - ay0 : sy1 - ay0, sx0 - ax0 : sx1 - ax0]
         return finish.apply_flip(img, self.flip)
@@ -358,7 +359,9 @@ _PAGE = r"""<!doctype html>
     </div>
     <div>
       <label class="row" for="black"><span>Sky darkness</span><output id="black_o"></output></label>
-      <input type="range" id="black" min="0" max="0.9" step="0.01">
+      <input type="range" id="black" min="0" max="1" step="0.01">
+      <label class="row" for="foreground"><span>Foreground</span><output id="foreground_o"></output></label>
+      <input type="range" id="foreground" min="0" max="4" step="0.05">
     </div>
     <div>
       <label class="row" for="contrast"><span>Contrast</span><output id="contrast_o"></output></label>
@@ -397,7 +400,7 @@ _PAGE = r"""<!doctype html>
 <script>
 const START = __START__;
 const $ = id => document.getElementById(id);
-const SLIDERS = ["exposure", "trails", "cleanup", "black", "contrast", "saturation", "warmth"];
+const SLIDERS = ["exposure", "trails", "cleanup", "black", "foreground", "contrast", "saturation", "warmth"];
 const HINTS = {
   trails: "The average of every photo, plus only what is really trail. Shift-click a streak to see which photo it came from.",
   classic: "The brightest value each pixel ever had: the usual way to stack trails. Noise piles up.",
@@ -417,6 +420,7 @@ function labels() {
   $("trails_o").textContent = v("trails").toFixed(2) + "×";
   $("cleanup_o").textContent = v("cleanup") === 0 ? "off" : v("cleanup").toFixed(2);
   $("black_o").textContent = Math.round(v("black") * 100) + "%";
+  $("foreground_o").textContent = v("foreground").toFixed(2);
   $("contrast_o").textContent = v("contrast").toFixed(2);
   $("saturation_o").textContent = v("saturation").toFixed(2);
   $("warmth_o").textContent = (v("warmth") > 0 ? "+" : "") + v("warmth").toFixed(2);

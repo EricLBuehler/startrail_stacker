@@ -34,25 +34,110 @@ def place_quads(quads, out, oy, ox):
 
 
 @njit(nogil=True, cache=True)
-def accumulate(frame, y0, y1, index, in_mean, total, top, second, which):
-    """Fold rows y0..y1 of one frame into the running sum, brightest, second brightest and "which frame"."""
+def accumulate(frame, y0, y1, index, do_sum, do_max, total, top, second, which, cfa, offset, lit, shift):
+    """Fold rows y0..y1 (even bounds) of one frame into the running sum, brightest, second brightest and "which frame".
+
+    "Brightest" is decided per Bayer cell, not per site: the frame in which
+    the cell's four sites together were brightest gives all four values. A
+    star's red, green and blue then come from the same moment, the moment it
+    was there. Decided site by site, a faint star would keep its green (two
+    sites, most light) but lose red and blue to some other frame's noise
+    peak, and faint trails would turn green.
+
+    `offset` (blocks_y, blocks_x, 3) is how much brighter this frame's sky is
+    than the reference sky, per colour, on a grid of blocks 2**shift pixels
+    wide. It is interpolated smoothly and taken off, so that every frame
+    enters with the same sky. In blocks marked `lit` (something lit up the
+    scene there in this frame) nothing is taken for the brightest value.
+    """
     W = frame.shape[1]
-    for y in range(y0, y1):
-        f = frame[y]
-        if in_mean:
-            t = total[y]
-            for x in range(W):
-                t[x] += f[x]
-        m, s, a = top[y], second[y], which[y]
-        for x in range(W):
-            v = f[x]
-            if v > s[x]:
-                if v > m[x]:
-                    s[x] = m[x]
-                    m[x] = v
-                    a[x] = index
-                else:
-                    s[x] = v
+    nby, nbx = offset.shape[0], offset.shape[1]
+    size = 1 << shift
+    inv = np.float32(1.0 / size)
+    line = np.empty((2, 2, nbx), np.float32)
+    v = np.empty((2, 2), np.int32)
+    for y in range(y0, y1, 2):
+        # Offsets along these two rows for their colours, interpolated between block centres.
+        for r in range(2):
+            fy = (y + r + 0.5) * inv - 0.5
+            j0 = min(max(int(np.floor(fy)), 0), max(nby - 2, 0))
+            j1 = min(j0 + 1, nby - 1)
+            ty = np.float32(min(max(fy - j0, 0.0), 1.0))
+            for k in range(2):
+                c = cfa[r, k]
+                for i in range(nbx):
+                    line[r, k, i] = offset[j0, i, c] + (offset[j1, i, c] - offset[j0, i, c]) * ty
+        by = min(y >> shift, nby - 1)
+        for x in range(0, W, 2):
+            fx = (x + 1.0) * inv - 0.5
+            i0 = min(max(int(np.floor(fx)), 0), max(nbx - 2, 0))
+            i1 = min(i0 + 1, nbx - 1)
+            tx = min(max(fx - i0, 0.0), 1.0)
+            cell = 0
+            for r in range(2):
+                for k in range(2):
+                    o = line[r, k, i0] + (line[r, k, i1] - line[r, k, i0]) * tx
+                    u = np.int32(frame[y + r, x + k]) - np.int32(np.floor(o + 0.5))
+                    if u < 0:
+                        u = 0
+                    elif u > 65535:
+                        u = 65535
+                    v[r, k] = u
+                    cell += u
+                    if do_sum:
+                        total[y + r, x + k] += u
+            if not do_max or lit[by, min(x >> shift, nbx - 1)] != 0:
+                continue
+            best = np.int32(top[y, x]) + np.int32(top[y, x + 1]) + np.int32(top[y + 1, x]) + np.int32(top[y + 1, x + 1])
+            if cell > best:
+                for r in range(2):
+                    for k in range(2):
+                        second[y + r, x + k] = top[y + r, x + k]
+                        top[y + r, x + k] = v[r, k]
+                        which[y + r, x + k] = index
+            else:
+                nxt = (np.int32(second[y, x]) + np.int32(second[y, x + 1]) + np.int32(second[y + 1, x])
+                       + np.int32(second[y + 1, x + 1]))  # fmt: skip
+                if cell > nxt:
+                    for r in range(2):
+                        for k in range(2):
+                            second[y + r, x + k] = v[r, k]
+
+
+@njit(nogil=True, cache=True)
+def block_levels(frame, black, cfa, shift, step, levels, high, scratch):
+    """Typical level of each block of a frame, per colour, above black: its median, robust to stars.
+
+    Blocks are 2**shift pixels wide and every `step`-th Bayer cell is sampled.
+    `high` gets the 90th percentile of green, which rises when thin bright
+    structure (lit branches) appears even if most of the block is still sky.
+    `scratch` is (3, enough) float32.
+    """
+    H, W = frame.shape
+    nby, nbx = levels.shape[0], levels.shape[1]
+    size = 1 << shift
+    count = np.zeros(3, np.int64)
+    for by in range(nby):
+        ya, yb = by * size, min((by + 1) * size, H)
+        if by == nby - 1:
+            yb = H
+        for bx in range(nbx):
+            xa, xb = bx * size, min((bx + 1) * size, W)
+            if bx == nbx - 1:
+                xb = W
+            count[:] = 0
+            for y in range(ya, yb - 1, 2 * step):
+                for x in range(xa, xb - 1, 2 * step):
+                    for p in range(2):
+                        for q in range(2):
+                            c = cfa[p, q]
+                            scratch[c, count[c]] = np.float32(frame[y + p, x + q]) - black[p, q]
+                            count[c] += 1
+            for c in range(3):
+                vals = np.sort(scratch[c, : count[c]])
+                levels[by, bx, c] = vals[count[c] // 2]
+                if c == 1:
+                    high[by, bx] = vals[(9 * count[c]) // 10]
 
 
 @njit(nogil=True, cache=True)
@@ -174,6 +259,42 @@ def mean_and_max(total, top, count, black, dark, has_dark, mu, mx):
 
 
 @njit(parallel=True, nogil=True, cache=True)
+def brightest_per_block(excess, which, q, frame_out, excess_out):
+    """For each q x q block: the largest excess in it and the frame that gave it. A reduced map for finding streaks."""
+    h, w = frame_out.shape
+    for j in prange(h):
+        for i in range(w):
+            best = np.float32(-1e30)
+            f = 0
+            for a in range(q):
+                for b in range(q):
+                    e = excess[j * q + a, i * q + b]
+                    if e > best:
+                        best = e
+                        f = which[j * q + a, i * q + b]
+            frame_out[j, i] = f
+            excess_out[j, i] = best
+
+
+@njit(nogil=True, cache=True)
+def take_second(mx, second, which, mask, frame, y0, x0, black, dark, has_dark):
+    """Where `mask` is set and the brightest value came from `frame`, use the second brightest instead."""
+    h, w = mask.shape
+    n = 0
+    for j in range(h):
+        y = y0 + j
+        for i in range(w):
+            x = x0 + i
+            if mask[j, i] and which[y, x] == frame:
+                b = black[y & 1, x & 1]
+                if has_dark:
+                    b += dark[y, x]
+                mx[y, x] = np.float32(second[y, x]) - b
+                n += 1
+    return n
+
+
+@njit(parallel=True, nogil=True, cache=True)
 def find_spikes(img, rel, floor, out):
     """Mark single sites that stand above all four same-colour neighbours while their direct neighbours do not.
 
@@ -224,23 +345,62 @@ def repair_sites(img, ys, xs):
 
 
 @njit(parallel=True, nogil=True, cache=True)
-def trail_excess(mu, mx, A, B, k_mid, k_spread, excess, score):
-    """How far the brightest value stands above what noise alone would give.
+def trail_excess(mu, mx, sky, A, B, k_mid, k_spread, excess, score):
+    """How far the brightest moment of each Bayer cell stands above what noise alone would give.
 
-    Per-frame noise variance is modelled as A*mean + B (per Bayer site). The
-    brightest of many noisy samples sits a predictable distance above the
-    mean; `excess` is what remains after taking that away, and `score` is the
-    same in units of its own scatter, limited so one wild pixel cannot pass
-    for a trail.
+    Per-frame noise variance is modelled as A*level + B (per Bayer site). The
+    brightest of many noisy cell sums sits a predictable distance above the
+    cell's level, and each site carries its share of that (in proportion to
+    its variance). `excess` is what remains at each site after taking its
+    share away; `score`, the same for all four sites of a cell, is the cell's
+    excess in units of its scatter, limited so one wild cell cannot pass for
+    a trail.
+
+    The level is the mean, or the open sky's own brightness there (`sky`) if
+    that is higher: a dark branch that swayed aside for a while shows plain
+    sky as its brightest value, and that is not a trail.
     """
     H, W = mu.shape
+    for cy in prange(H // 2):
+        y = 2 * cy
+        for x in range(0, W, 2):
+            var_sum = np.float32(0.0)
+            d_sum = np.float32(0.0)
+            for r in range(2):
+                for k in range(2):
+                    base = max(mu[y + r, x + k], sky[y + r, x + k])
+                    var_sum += max(A[r, k] * base + B[r, k], np.float32(1e-6))
+                    d_sum += mx[y + r, x + k] - base
+            sd = np.sqrt(var_sum)
+            sc = min(max((d_sum - k_mid * sd) / (k_spread * sd), np.float32(-3.0)), np.float32(6.0))
+            for r in range(2):
+                for k in range(2):
+                    base = max(mu[y + r, x + k], sky[y + r, x + k])
+                    var = max(A[r, k] * base + B[r, k], np.float32(1e-6))
+                    excess[y + r, x + k] = mx[y + r, x + k] - base - k_mid * var / sd
+                    score[y + r, x + k] = sc
+
+
+@njit(parallel=True, nogil=True, cache=True)
+def spread_grid(grid, cfa, shift, out):
+    """Lay a coarse per-colour grid (blocks of 2**shift pixels) out as a smooth full-size mosaic."""
+    H, W = out.shape
+    nby, nbx = grid.shape[0], grid.shape[1]
+    inv = 1.0 / (1 << shift)
     for y in prange(H):
+        fy = (y + 0.5) * inv - 0.5
+        j0 = min(max(int(np.floor(fy)), 0), max(nby - 2, 0))
+        j1 = min(j0 + 1, nby - 1)
+        ty = np.float32(min(max(fy - j0, 0.0), 1.0))
         for x in range(W):
-            a, b = A[y & 1, x & 1], B[y & 1, x & 1]
-            sd = np.sqrt(max(a * mu[y, x] + b, np.float32(1e-6)))
-            e = mx[y, x] - mu[y, x] - k_mid * sd
-            excess[y, x] = e
-            score[y, x] = min(max(e / (k_spread * sd), np.float32(-3.0)), np.float32(6.0))
+            fx = (x + 0.5) * inv - 0.5
+            i0 = min(max(int(np.floor(fx)), 0), max(nbx - 2, 0))
+            i1 = min(i0 + 1, nbx - 1)
+            tx = np.float32(min(max(fx - i0, 0.0), 1.0))
+            c = cfa[y & 1, x & 1]
+            top = grid[j0, i0, c] + (grid[j0, i1, c] - grid[j0, i0, c]) * tx
+            bot = grid[j1, i0, c] + (grid[j1, i1, c] - grid[j1, i0, c]) * tx
+            out[y, x] = top + (bot - top) * ty
 
 
 @njit(nogil=True, cache=True, inline="always")
@@ -254,27 +414,77 @@ def _weight(s, lo, span):
 
 
 @njit(nogil=True, cache=True, inline="always")
-def _site(mu, excess, score, A, B, k_mid, y, x, mode, lo, span, strength):
-    """Value of one site in the chosen picture: 0 = mean only, 1 = mean plus trails, 2 = plain brightest value."""
+def _darken(m, glow, dark, fore, ratio):
+    """A level with the share `dark` of the sky's glow taken off.
+
+    Above the glow that is a plain subtraction. Below it (branches against
+    the sky) a subtraction would hit zero and leave flat black with stray
+    colour, so the level falls away as a power of how far below the glow the
+    cell lies (`ratio`, from all four sites, so the colour stays what it was).
+    Left to follow the subtraction that power is steep, and everything in
+    front of the sky becomes a black cut-out. `fore` limits it: at 1 a tree is
+    as much darker than the sky as it was in the photos, above 1 it is brought
+    up towards the sky but never past it, at 0 it is the black cut-out.
+    """
+    if m >= glow or glow <= 0:
+        return m - dark * glow
+    if m <= 0 or ratio <= 0:
+        return np.float32(0.0)
+    if ratio >= 1:
+        return (1 - dark) * m
+    steep = np.float32(1000.0) if dark >= np.float32(0.999) else 1 / (1 - dark)
+    if fore > 0:
+        steep = min(steep, 1 / fore)
+    return (1 - dark) * m * np.power(ratio, steep - 1)
+
+
+@njit(nogil=True, cache=True, inline="always")
+def _site(mu, excess, score, sky, A, B, k_mid, y, x, mode, lo, span, strength, dark, fore):
+    """Value of one site in the chosen picture: 0 = mean only, 1 = mean plus trails, 2 = plain brightest value.
+
+    `dark` is how much of the sky's own glow is taken off (0..1), `fore` how much
+    of the foreground's brightness is kept (1 = as in the photos).
+    """
     m = mu[y, x]
+    glow = sky[y, x]
+    yc, xc = y & ~1, x & ~1
+    var_sum = np.float32(0.0)
+    e_sum = np.float32(0.0)
+    m_sum = np.float32(0.0)
+    g_sum = np.float32(0.0)
+    for r in range(2):
+        for k in range(2):
+            var_sum += max(A[r, k] * max(mu[yc + r, xc + k], sky[yc + r, xc + k]) + B[r, k], np.float32(1e-6))
+            e_sum += excess[yc + r, xc + k]
+            m_sum += mu[yc + r, xc + k]
+            g_sum += sky[yc + r, xc + k]
+    floor = _darken(m, glow, dark, fore, m_sum / g_sum if g_sum > 0 else np.float32(1.0))
     if mode == 0:
-        return m
-    lift = k_mid * np.sqrt(max(A[y & 1, x & 1] * m + B[y & 1, x & 1], np.float32(1e-6)))  # what noise alone adds to the brightest value
+        return floor
+    base = max(m, glow)
+    # What noise alone adds: the brightest cell sum stands k_mid of its scatter above the cell's level, and this
+    # site carries its share of that.
+    sd = np.sqrt(var_sum)
+    lift = k_mid * max(A[y & 1, x & 1] * base + B[y & 1, x & 1], np.float32(1e-6)) / sd
     e = excess[y, x]
     if mode == 2:
-        return m + e + lift
+        return base - dark * glow + e + lift
     w = _weight(score[y, x], lo, span)
     if w <= 0:
-        return m
-    # `excess` has the noise lift taken off, which is right where the brightest value was a noise peak. Where it
-    # was a star, there was no such lift to take off: the further the value stands above it, the more is given back.
-    if lift > 0:
-        e += lift * _weight((e + lift) / lift, np.float32(1.15), np.float32(0.85))
-    return m + strength * w * e
+        return floor
+    # `excess` has the noise lift taken off, which is right where the brightest moment was a noise peak. Where it
+    # was a star, there was no such lift to take off: the further the cell stands above it, the more is given back.
+    whole = k_mid * sd
+    if whole > 0:
+        e += lift * _weight((e_sum + whole) / whole, np.float32(1.05), np.float32(0.45))
+    if e_sum <= 0:
+        return floor
+    # The trail's own light goes on top of what is there.
+    return floor + strength * w * e
 
 
 @njit(parallel=True, nogil=True, cache=True)
-def composite(mu, excess, score, A, B, k_mid, mode, lo, span, strength, gain, out):
+def composite(mu, excess, score, sky, A, B, k_mid, mode, lo, span, strength, dark, fore, gain, cap, out):
     """Full-resolution mosaic of the chosen picture, each site multiplied by its colour's gain (2x2).
 
     White-balancing here, before the demosaic, matters: the demosaic fills in
@@ -284,12 +494,18 @@ def composite(mu, excess, score, A, B, k_mid, mode, lo, span, strength, gain, ou
     H, W = mu.shape
     for y in prange(H):
         for x in range(W):
-            out[y, x] = gain[y & 1, x & 1] * _site(mu, excess, score, A, B, k_mid, y, x, mode, lo, span, strength)
+            v = _site(mu, excess, score, sky, A, B, k_mid, y, x, mode, lo, span, strength, dark, fore)
+            out[y, x] = gain[y & 1, x & 1] * min(v, cap[y & 1, x & 1])
 
 
 @njit(parallel=True, nogil=True, cache=True)
-def composite_binned(mu, excess, score, A, B, k_mid, mode, lo, span, strength, cfa, cells, out):
-    """The chosen picture as camera RGB, averaged over blocks of `cells` x `cells` Bayer cells. No demosaic needed."""
+def composite_binned(mu, excess, score, sky, A, B, k_mid, mode, lo, span, strength, dark, fore, cap, cfa, cells, out):
+    """The chosen picture as camera RGB, averaged over blocks of `cells` x `cells` Bayer cells. No demosaic needed.
+
+    `cap` (2x2) is the level at which each site counts as blown. Capping
+    before averaging keeps a blown star white: averaged first, its clipped
+    green would no longer be recognisable as clipped and it would turn pink.
+    """
     h, w = out.shape[0], out.shape[1]
     n = cells * cells
     for j in prange(h):
@@ -300,7 +516,8 @@ def composite_binned(mu, excess, score, A, B, k_mid, mode, lo, span, strength, c
                     y, x = 2 * (j * cells + cy), 2 * (i * cells + cx)
                     for a in range(2):
                         for b in range(2):
-                            acc[cfa[a, b]] += _site(mu, excess, score, A, B, k_mid, y + a, x + b, mode, lo, span, strength)
+                            v = _site(mu, excess, score, sky, A, B, k_mid, y + a, x + b, mode, lo, span, strength, dark, fore)
+                            acc[cfa[a, b]] += min(v, cap[a, b])
             out[j, i, 0] = acc[0] / n
             out[j, i, 1] = acc[1] / (2 * n)
             out[j, i, 2] = acc[2] / n
@@ -372,6 +589,80 @@ def demosaic(p, cfa, green, out):
 
 
 @njit(parallel=True, nogil=True, cache=True)
+def open_sky(mu, sky, lo, hi, out):
+    """Mark the sites whose mean is within a few percent of the open sky's level: 255 = plain sky, 0 = something else."""
+    H, W = mu.shape
+    for y in prange(H):
+        for x in range(W):
+            g = sky[y, x]
+            if g <= 0:
+                out[y, x] = 0
+                continue
+            t = (abs(mu[y, x] / g - 1) - lo) / (hi - lo)
+            t = min(max(t, np.float32(0.0)), np.float32(1.0))
+            out[y, x] = np.uint8(255 * (1 - t * t * (3 - 2 * t)) + 0.5)
+
+
+@njit(parallel=True, nogil=True, cache=True)
+def smooth_along(img, is_sky, flow, shift, pole, reach, y_off, x_off, out):
+    """Average each pixel of open sky with its neighbours along the direction the stars move there.
+
+    A star is equally bright all along its trail, so averaging along the
+    trail changes nothing but the noise, and closes the short gap between
+    one exposure and the next. It reaches `reach` pixels either way, less
+    close to `pole` where the trails curve too tightly for a straight
+    stretch of that length. `flow` holds the direction as (cos 2a, sin 2a)
+    on a grid of blocks 2**shift pixels wide; `is_sky` keeps branches and
+    anything else that is not sky out of it, both as a source and as a
+    target.
+    """
+    H, W = img.shape[0], img.shape[1]
+    nby, nbx = flow.shape[0], flow.shape[1]
+    inv = 1.0 / (1 << shift)
+    RUN = 16
+    for y in prange(H):
+        fy = (y + y_off + 0.5) * inv - 0.5
+        j0 = min(max(int(np.floor(fy)), 0), max(nby - 2, 0))
+        j1 = min(j0 + 1, nby - 1)
+        wy = min(max(fy - j0, 0.0), 1.0)
+        for xa in range(-(x_off % RUN), W, RUN):  # runs are laid out on the whole picture, so a cut-out window agrees with it
+            xm = xa + RUN // 2
+            fx = (xm + x_off + 0.5) * inv - 0.5
+            i0 = min(max(int(np.floor(fx)), 0), max(nbx - 2, 0))
+            i1 = min(i0 + 1, nbx - 1)
+            wx = min(max(fx - i0, 0.0), 1.0)
+            c2 = (flow[j0, i0, 0] * (1 - wx) + flow[j0, i1, 0] * wx) * (1 - wy) + (flow[j1, i0, 0] * (1 - wx) + flow[j1, i1, 0] * wx) * wy
+            s2 = (flow[j0, i0, 1] * (1 - wx) + flow[j0, i1, 1] * wx) * (1 - wy) + (flow[j1, i0, 1] * (1 - wx) + flow[j1, i1, 1] * wx) * wy
+            a = 0.5 * np.arctan2(s2, c2)
+            tx, ty = np.cos(a), np.sin(a)
+            r = np.hypot(xm + x_off - pole[0], y + y_off - pole[1])
+            K = int(min(reach, np.sqrt(0.6 * r)) + 0.5)  # a chord this long strays under a third of a pixel from the arc
+            for x in range(max(xa, 0), min(xa + RUN, W)):
+                m = is_sky[y, x]
+                if K == 0 or m == 0:
+                    out[y, x, 0], out[y, x, 1], out[y, x, 2] = img[y, x, 0], img[y, x, 1], img[y, x, 2]
+                    continue
+                a0 = np.float32(0.0)
+                a1 = np.float32(0.0)
+                a2 = np.float32(0.0)
+                ws = np.float32(0.0)
+                for k in range(-K, K + 1):
+                    xx = int(np.floor(x + k * tx + 0.5))
+                    yy = int(np.floor(y + k * ty + 0.5))
+                    if xx < 0 or yy < 0 or xx >= W or yy >= H:
+                        continue
+                    w = np.float32(is_sky[yy, xx])
+                    a0 += w * img[yy, xx, 0]
+                    a1 += w * img[yy, xx, 1]
+                    a2 += w * img[yy, xx, 2]
+                    ws += w
+                f = np.float32(m) / np.float32(255.0)
+                out[y, x, 0] = img[y, x, 0] + f * (a0 / ws - img[y, x, 0])
+                out[y, x, 1] = img[y, x, 1] + f * (a1 / ws - img[y, x, 1])
+                out[y, x, 2] = img[y, x, 2] + f * (a2 / ws - img[y, x, 2])
+
+
+@njit(parallel=True, nogil=True, cache=True)
 def tone(cam, wb, matrix, scale, gain, black, saturation, curve, curve_top, encode, out):
     """Camera RGB (data numbers above black) -> display-ready 16-bit sRGB.
 
@@ -404,8 +695,10 @@ def tone(cam, wb, matrix, scale, gain, black, saturation, curve, curve_top, enco
             k = min(int(t), n - 1)
             Yt = curve[k] + (curve[k + 1] - curve[k]) * (t - k)
             ratio = Yt / Y
+            # Colour is strongest where there is light to carry it; the faintest tones stay closer to neutral.
+            sat = 1 + (saturation - 1) * min(Yt * np.float32(8.0), np.float32(1.0))
             for ch, v in ((0, R), (1, G), (2, Bl)):
-                d = Yt + saturation * (v * ratio - Yt)
+                d = Yt + sat * (v * ratio - Yt)
                 out[y, x, ch] = encode[int(min(max(d, np.float32(0.0)), np.float32(1.0)) * 65535 + 0.5)]
 
 

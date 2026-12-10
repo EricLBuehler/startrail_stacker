@@ -14,7 +14,7 @@ FRAMES = 48
 
 def camera_view(prep, view):
     """The picture as camera RGB above black, comparable with the truth divided by the white balance."""
-    return finish.camera_rgb(prep, finish.Look(view=view), wb=synth.WB) / synth.WB
+    return finish.camera_rgb(prep, finish.Look(view=view, black=0.0, smooth=0.0), wb=synth.WB) / synth.WB
 
 
 def regions(truth):
@@ -66,7 +66,7 @@ def test_trail_strength_and_cleanup_controls(steady):
     _, truth, stack = steady
     prep = finish.prepare(stack)
     mean, top, empty, on_trail, _ = regions(truth)
-    look = finish.Look()
+    look = finish.Look(black=0.0, smooth=0.0)
     one = finish.camera_rgb(prep, look, wb=synth.WB)
     double = finish.camera_rgb(prep, replace(look, trails=2.0), wb=synth.WB)
     off = finish.camera_rgb(prep, replace(look, cleanup=0.0), wb=synth.WB)

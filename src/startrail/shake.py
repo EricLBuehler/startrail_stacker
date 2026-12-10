@@ -138,6 +138,16 @@ class Motion:
     strength: float | None = None  # shared fine detail relative to what is usual for these patches; low means blurred
     measured: bool = False
     error: float = 0.0  # how uncertain (dx, dy) is, in pixels, judged from how well the patches agree
+    scatter: float = 0.0  # how far single patches sit from the common movement, in pixels (rms)
+    field: np.ndarray | None = None  # (patches, 2) movement of every patch, NaN where it could not be measured
+
+    def rigid(self) -> bool:
+        """Whether the patches moved together, as they must if it was the camera that moved.
+
+        Trees sway, droop and spring back; then every patch tells its own
+        story and the "movement" is the scene's, not the camera's.
+        """
+        return self.measured and self.scatter <= max(0.6, 0.3 * float(np.hypot(self.dx, self.dy)))
 
     def reach(self, shape) -> float:
         """Largest displacement anywhere in the image, in pixels."""
@@ -175,16 +185,17 @@ class Tracker:
             has = usual >= 0.15 * usual.max()
             rows.append((x0 + CELL, y0 + CELL, 2 * dx, 2 * dy, z, float(np.min((strength / usual)[has]))))
         r = np.array(rows)
+        field = np.where(r[:, 4:5] >= GOOD_Z, r[:, 2:4], np.nan)
         good = r[r[:, 4] >= GOOD_Z]
         if len(good) < 3:
-            return Motion(cells=len(good), strength=float(np.median(r[:, 5])))
+            return Motion(cells=len(good), strength=float(np.median(r[:, 5])), field=field)
         tx, ty = float(np.median(good[:, 2])), float(np.median(good[:, 3]))
         # Drop patches that disagree with the rest (something moved in them), then average.
         resid = np.hypot(good[:, 2] - tx, good[:, 3] - ty)
         keep = good[resid <= max(0.5, 3 * 1.4826 * float(np.median(resid)))]
         # Real matches agree with each other; chance matches land anywhere. Without agreement there is no measurement.
         if len(keep) < max(3, 0.5 * len(good)):
-            return Motion(cells=len(keep), strength=float(np.median(r[:, 5])))
+            return Motion(cells=len(keep), strength=float(np.median(r[:, 5])), field=field)
         w = np.minimum(keep[:, 4], 40.0)
         tx, ty = float(np.average(keep[:, 2], weights=w)), float(np.average(keep[:, 3], weights=w))
         theta = 0.0
@@ -206,8 +217,8 @@ class Tracker:
             if reach > 0.3 and abs(sol[2]) > 4 * np.sqrt(cov[2, 2]):
                 tx, ty, theta = float(sol[0]), float(sol[1]), float(sol[2])
         miss = np.hypot(keep[:, 2] - (tx - theta * py), keep[:, 3] - (ty + theta * px))
-        error = float(np.sqrt(np.mean(miss**2) / len(keep)))
-        return Motion(tx, ty, theta, len(keep), float(np.median(keep[:, 5])), True, error)
+        scatter = float(np.sqrt(np.mean(miss**2)))
+        return Motion(tx, ty, theta, len(keep), float(np.median(keep[:, 5])), True, scatter / np.sqrt(len(keep)), scatter, field)
 
 
 def build_tracker(probes: list[np.ndarray], black: np.ndarray, pool=None) -> Tracker:
